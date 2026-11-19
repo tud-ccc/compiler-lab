@@ -112,3 +112,40 @@ def test_llvm_vectorizer_stages(tmp_path):
     assert [r.status for r in results[1:]] == ["bit-identical"] * 3
     log = (results[3].dump / "compile.log").read_text()
     assert "llvm_vectorize: True" in log
+
+
+# ---------------------------------------------------------------------------
+# Stages that start from `algeco` on tensors (Task 2)
+# ---------------------------------------------------------------------------
+
+TO_LOOPS = "algeco-generalize,algeco-bufferize,algeco-lower-to-loops"
+FUSED = "algeco-generalize,algeco-fuse,dce,algeco-bufferize,algeco-lower-to-loops"
+TENSOR_TASK = Task(
+    title="test task on tensors",
+    model=layer,
+    numpy_model=numpy_layer,
+    inputs=inputs,
+    stages=[
+        Stage("loops", ""),
+        Stage("algeco", "", frontend="algeco"),
+        Stage("to loops", TO_LOOPS, frontend="algeco"),
+        Stage("fused", FUSED, frontend="algeco", exact=False),
+        Stage("fused, exact", FUSED, frontend="algeco"),
+    ],
+)
+
+
+@pytest.mark.task2_part4
+def test_tensor_stages_are_interpreted_and_buffer_stages_compiled(tmp_path):
+    results = run(TENSOR_TASK, batch=4, out=tmp_path, repeat=1)
+    loops, tensors, to_loops, fused, fused_exact = results
+    # on tensors: checked with the interpreter, not timed
+    assert tensors.status == "bit-identical" and "interpreted" in tensors.detail
+    assert tensors.seconds is None and tensors.buffers is None
+    # bufferized: compiled and timed
+    assert to_loops.status == "bit-identical" and to_loops.seconds > 0
+    assert to_loops.buffers == loops.buffers == 4
+    # bias folding reorders additions
+    assert fused.status == "close" and fused.buffers == 1
+    assert fused_exact.status == "WRONG"
+    assert "interpreted" in report(results, None)

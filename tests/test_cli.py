@@ -89,3 +89,17 @@ def test_llvm_vectorizers_only_on_request(capsys, tmp_path):
     assert main([str(src), "--emit=asm", "--llvm-vectorize"]) == 0
     vectorized = capsys.readouterr().out
     assert default != vectorized
+
+
+def test_split_input_file(tmp_path, capsys):
+    """Chunks between `// -----` lines are separate modules (as in xdsl-opt)."""
+    src = tmp_path / "split.mlir"
+    src.write_text(
+        "func.func @a() {\n  func.return\n}\n"
+        "// -----\n"
+        "func.func @a() {\n  func.return\n}\n"  # the same name: a second module
+    )
+    assert main([str(src), "--split-input-file"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("builtin.module") == 2
+    assert out.count("// -----") == 1

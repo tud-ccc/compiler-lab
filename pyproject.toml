@@ -19,6 +19,13 @@ packages = ["src/algeco"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "task2_part1: Task 2, part 1 (the algeco dialect)",
+    "task2_part2: Task 2, part 2 (generic operations)",
+    "task2_part3: Task 2, part 3 (bufferization)",
+    "task2_part4: Task 2, part 4 (fusion of generic operations)",
+    "task1: needs your loop passes of Task 1 (not graded in Task 2)",
+]
 
 [tool.ruff]
 line-length = 88

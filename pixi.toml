@@ -44,6 +44,7 @@ algeco = { cmd = "algeco", description = "Run the algeco driver" }
 # PyTorch training (examples/image_mlp.py) needs all cores.
 mlp = { cmd = "python examples/mlp.py", description = "Run the MLP example end-to-end", env = { OPENBLAS_NUM_THREADS = "1", OMP_NUM_THREADS = "1" } }
 task1 = { cmd = "python tasks/task1/run.py", description = "Task 1 testbed: your loop passes on the MLP", env = { OPENBLAS_NUM_THREADS = "1", OMP_NUM_THREADS = "1" } }
+task2 = { cmd = "python tasks/task2/run.py", description = "Task 2 testbed: the algeco pipeline on the MLP", env = { OPENBLAS_NUM_THREADS = "1", OMP_NUM_THREADS = "1" } }
 
 # --------------------------------------------------------------------------
 # Development / grading feature
@@ -59,7 +60,7 @@ filecheck = "~=1.0"  # Python reimplementation of LLVM FileCheck (used by xDSL t
 [feature.dev.tasks]
 test = { cmd = "pytest", description = "Run Python unit tests" }
 filecheck = { cmd = "lit -v tests/filecheck", description = "Run FileCheck IR tests" }
-test-all = { depends-on = ["test", "filecheck"], description = "Run all tests" }
+test-all = { cmd = "pytest; lit -v tests/filecheck", description = "Run all tests: the Python unit tests, then the FileCheck IR tests (both run even if one fails)" }
 lint = { cmd = "ruff check src tests examples tasks", description = "Lint the code" }
 fmt = { cmd = "ruff format src tests examples tasks", description = "Format the code" }
 

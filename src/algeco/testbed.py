@@ -7,6 +7,10 @@ for every stage:
 - whether the result is still correct, compared with the stage without passes
 - how fast the compiled code runs, and the speedup over the stage without passes
 
+A stage can start from `algeco` operations on tensors (`frontend="algeco"`).
+If its pipeline doesn't bufferize, the stage is interpreted: its result is
+checked, but not timed.
+
 Every stage is compiled with `dump=`, so the IR after each pass is in
 `<out>/<stage>/<model>_<shapes>/` (see `algeco/dump.py`).
 """
@@ -16,7 +20,7 @@ import re
 import shutil
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +34,8 @@ class Stage:
     name: str
     passes: str  # a pass pipeline, e.g. "algeco-interchange,algeco-tile"
     llvm_vectorize: bool = False  # let LLVM's own vectorizers run on the result
+    frontend: str = "loops"  # what the frontend emits: "loops" or "algeco"
+    exact: bool | None = None  # bit-identical to the reference? None: as the task
 
     @property
     def directory(self) -> str:
@@ -55,8 +61,9 @@ class Result:
     status: str  # reference, bit-identical, close, WRONG, FAILED
     detail: str = ""
     changed: list[tuple[str, bool]] | None = None  # (pass, changed the IR?)
-    seconds: float | None = None  # per sample
+    seconds: float | None = None  # per sample; None: failed, or interpreted
     dump: Path | None = None
+    buffers: int | None = None  # number of `memref.alloc` in the final IR
 
 
 # ---------------------------------------------------------------------------
@@ -121,6 +128,7 @@ def run_stage(
         passes=stage.passes,
         llvm_vectorize=stage.llvm_vectorize,
         dump=out / stage.directory,
+        frontend=stage.frontend,
     )
     try:
         output = jitted(*args)
@@ -132,9 +140,16 @@ def run_stage(
     if reference is None:
         status, detail = "reference", ""
     else:
-        status, detail = compare(output, reference, task.exact)
+        exact = task.exact if stage.exact is None else stage.exact
+        status, detail = compare(output, reference, exact)
+    compiled = jitted.compile(*args)
+    if compiled.function is None:  # still on tensors: interpreted, not timed
+        detail = ", ".join(filter(None, [detail, "interpreted"]))
+        return Result(stage, status, detail, pass_effects(dump), None, dump), output
     seconds = best_time(lambda: jitted(*args), repeat) / len(args[0])
-    return Result(stage, status, detail, pass_effects(dump), seconds, dump), output
+    buffers = compiled.mlir.count("memref.alloc(")
+    result = Result(stage, status, detail, pass_effects(dump), seconds, dump, buffers)
+    return result, output
 
 
 def run(
@@ -180,25 +195,25 @@ def short(pass_name: str) -> str:
 
 def report(results: Sequence[Result], numpy_seconds: float | None) -> str:
     base = next((r.seconds for r in results if r.seconds), None)
-    rows = [("stage", "changed the IR", "result", "µs/sample", "speedup")]
+    rows = [
+        ("stage", "passes without effect", "result", "allocs", "µs/sample", "speedup")
+    ]
     for r in results:
-        if r.changed:
-            changed = ", ".join(
-                f"{short(p)} {'yes' if c else 'no'}" for p, c in r.changed
-            )
-        else:
-            changed = "-"
+        # Passes that left the IR as it was: not implemented, or not applicable.
+        idle = [short(p) for p, did_change in r.changed or [] if not did_change]
+        changed = ", ".join(idle) or "-"
         result = r.status + (
             f" ({r.detail})" if r.detail and r.status != "FAILED" else ""
         )
+        buffers = "-" if r.buffers is None else str(r.buffers)
         time_ = f"{r.seconds * 1e6:.2f}" if r.seconds else "-"
         speedup = f"{base / r.seconds:.1f}x" if base and r.seconds else "-"
-        rows.append((r.stage.name, changed, result, time_, speedup))
+        rows.append((r.stage.name, changed, result, buffers, time_, speedup))
     if numpy_seconds:
         speedup = f"{base / numpy_seconds:.1f}x" if base else "-"
-        rows.append(("NumPy", "-", "-", f"{numpy_seconds * 1e6:.2f}", speedup))
+        rows.append(("NumPy", "-", "-", "-", f"{numpy_seconds * 1e6:.2f}", speedup))
 
-    widths = [max(len(row[c]) for row in rows) for c in range(5)]
+    widths = [max(len(row[c]) for row in rows) for c in range(6)]
     lines = []
     for n, row in enumerate(rows):
         cells = [
@@ -219,7 +234,7 @@ def report(results: Sequence[Result], numpy_seconds: float | None) -> str:
 def with_llvm_vectorizer(stages: Sequence[Stage]) -> list[Stage]:
     """The stages, followed by the same stages compiled with LLVM's vectorizers."""
     vectorized = [
-        Stage(f"{s.name}, LLVM vectorizer", s.passes, llvm_vectorize=True)
+        replace(s, name=f"{s.name}, LLVM vectorizer", llvm_vectorize=True)
         for s in stages
     ]
     return [*stages, *vectorized]
@@ -240,7 +255,7 @@ def main(task: Task, argv: Sequence[str] | None = None, out: Path | None = None)
 
     stages = list(task.stages)
     if args.passes is not None:
-        stages = [stages[0], Stage("custom", args.passes)]
+        stages = [stages[0], replace(stages[-1], name="custom", passes=args.passes)]
     if args.llvm_vectorize:
         stages = with_llvm_vectorizer(stages)
     out = out or Path("out")
@@ -250,12 +265,18 @@ def main(task: Task, argv: Sequence[str] | None = None, out: Path | None = None)
         print(task.description)
     print(
         f"batch {args.batch}"
-        + (", results must be bit-identical to the baseline" if task.exact else "")
+        + (", results must be bit-identical to the first stage" if task.exact else "")
+        + (
+            " (close, where a stage may reorder additions)"
+            if task.exact and any(s.exact is False for s in stages)
+            else ""
+        )
     )
     print()
     width = max(len(s.name) for s in stages)
     for s in stages:
-        print(f"  {s.name.ljust(width)}  {s.passes or '(no passes)'}")
+        frontend = "algeco: " if s.frontend == "algeco" else ""
+        print(f"  {s.name.ljust(width)}  {frontend}{s.passes or '(no passes)'}")
     print()
 
     results = run(task, args.batch, out, stages, args.repeat)

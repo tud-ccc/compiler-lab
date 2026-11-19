@@ -10,3 +10,4 @@ examples/weights/
 examples/out/
 .doit.db*
 tasks/*/out/
+.ipynb_checkpoints/

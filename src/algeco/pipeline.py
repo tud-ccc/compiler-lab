@@ -5,7 +5,7 @@ from io import StringIO
 
 from xdsl.context import Context
 from xdsl.dialect_interfaces.op_asm import OpAsmDialectInterface
-from xdsl.dialects import memref
+from xdsl.dialects import arith, memref
 from xdsl.dialects.builtin import (
     Attribute,
     Builtin,
@@ -50,7 +50,7 @@ INLINE_GLOBAL_BYTES = 64
 
 @dataclass(eq=False, repr=False)
 class ResourcePrinter(Printer):
-    """Prints the data of large globals (e.g. weights) at the end of the module.
+    """Prints the data of large constants (e.g. weights) at the end of the module.
 
     The initial value of such a global is printed as a reference to a resource,
     and its bytes in the module's resource section, as hex::
@@ -73,13 +73,20 @@ class ResourcePrinter(Printer):
 
     def print_module(self, module: ModuleOp) -> None:
         for op in module.walk():
-            value = getattr(op, "initial_value", None)
+            if isinstance(op, memref.GlobalOp):
+                value, key = op.initial_value, op.sym_name.data
+            elif isinstance(op, arith.ConstantOp):
+                # Tensor constants (Task 2), named after their SSA value.
+                value, key = op.value, op.result.name_hint or "cst"
+            else:
+                continue
             if (
-                isinstance(op, memref.GlobalOp)
-                and isinstance(value, DenseIntOrFPElementsAttr)
+                isinstance(value, DenseIntOrFPElementsAttr)
                 and len(value.data.data) > INLINE_GLOBAL_BYTES
             ):
-                self.resource_keys[id(value)] = op.sym_name.data
+                while key in self.resource_keys.values():
+                    key += "_"
+                self.resource_keys[id(value)] = key
         self.print_op(module)
         self.print_resources()
 
@@ -126,16 +133,20 @@ def inline_resources(module: ModuleOp) -> None:
     """
     blobs = Builtin.get_interface(OpAsmDialectInterface)
     for op in module.walk():
-        value = getattr(op, "initial_value", None)
-        if isinstance(op, memref.GlobalOp) and isinstance(value, DenseResourceAttr):
+        if isinstance(op, memref.GlobalOp):
+            name = "initial_value"
+        elif isinstance(op, arith.ConstantOp):
+            name = "value"
+        else:
+            continue
+        value = op.properties[name]
+        if isinstance(value, DenseResourceAttr):
             key = value.resource_handle.data
             blob = blobs.build_resources([key]).get(key)
             if blob is None:
                 raise ValueError(f"resource '{key}' has no data")
             data = bytes.fromhex(blob[len("0x") + 8 :])  # skip the alignment
-            op.properties["initial_value"] = DenseIntOrFPElementsAttr(
-                value.type, BytesAttr(data)
-            )
+            op.properties[name] = DenseIntOrFPElementsAttr(value.type, BytesAttr(data))
 
 
 def to_text(module: ModuleOp) -> str:

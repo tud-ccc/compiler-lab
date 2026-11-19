@@ -15,6 +15,9 @@ Usage::
     @algeco.jit(dump="dump/")   # write the IR of every stage to dump/<name>_<shapes>/
     def ...                     # (see `algeco.dump`), with a compile.log
 
+    @algeco.jit(frontend="algeco", passes="algeco-generalize,...")   # Task 2
+    def ...                     # start from `algeco` ops on tensors
+
 Arrays the function captures (from an enclosing function or a global) are
 compiled into the code as constants, while parameters stay runtime inputs.
 This lets you compile in stages, e.g. specialize the MLP to trained weights::
@@ -34,11 +37,15 @@ afterwards does not affect code that is already compiled.
 On the first call with a given set of input shapes, algeco
 
 1. calls the function on `Var` placeholders, which builds an expression tree,
-2. emits loops for it (`LoopEmitter`),
+2. emits loops for it (`LoopEmitter`), or, with `frontend="algeco"`, `algeco`
+   operations on tensors (`AlgecoEmitter`),
 3. runs the pass pipeline,
 4. lowers to LLVM IR, compiles a shared library, and loads it.
 
 Later calls with the same shapes reuse the compiled code.
+
+The backend only compiles code on buffers. If the pipeline leaves tensors, the
+NumPy interpreter (`algeco.interpret`) runs the function instead, slowly.
 
 Calling convention: the compiled function receives one pointer per input and
 one for the output, and **the output never overlaps an input** (it is always a
@@ -55,25 +62,39 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from xdsl.dialects.builtin import ModuleOp
+from xdsl.dialects.builtin import ModuleOp, TensorType
 
 from algeco.backend import CompiledFunction, build_shared_library, compile_llvm_ir
 from algeco.backend.runtime import as_buffers
 from algeco.context import make_context
 from algeco.dump import Dump
+from algeco.frontend.emit_algeco import AlgecoEmitter
 from algeco.frontend.emit_loops import LoopEmitter
 from algeco.frontend.expr import Const, Expr, Var, walk
+from algeco.interpret import interpret
 from algeco.pipeline import run_passes, to_llvm_ir, to_text
 
 Shapes = tuple[tuple[int, ...], ...]
 
+EMITTERS = {"loops": LoopEmitter, "algeco": AlgecoEmitter}
+
 
 @dataclass
 class Compiled:
-    function: CompiledFunction
+    function: CompiledFunction | None  # None: on tensors, interpreted
     out_shape: tuple[int, ...]
     mlir: str
     llvm_ir: str
+    module: ModuleOp
+
+
+def on_tensors(module: ModuleOp) -> bool:
+    """Does `module` still compute on tensors (it is not bufferized)?"""
+    return any(
+        isinstance(value.type, TensorType)
+        for op in module.walk()
+        for value in (*op.operands, *op.results)
+    )
 
 
 class JitFunction:
@@ -83,7 +104,11 @@ class JitFunction:
         passes: str = "",
         llvm_vectorize: bool = False,
         dump: str | Path | None = None,
+        frontend: str = "loops",
     ):
+        if frontend not in EMITTERS:
+            raise ValueError(f"unknown frontend '{frontend}': {sorted(EMITTERS)}")
+        self.frontend = frontend
         self.fn = fn
         self.name = fn.__name__
         # Symbol of the compiled function. The prefix keeps it from clashing with
@@ -128,7 +153,7 @@ class JitFunction:
     def emit(self, *arrays: np.ndarray) -> ModuleOp:
         """The IR emitted by the frontend, before any passes."""
         params, result = self.expr(*(np.shape(a) for a in arrays))
-        return LoopEmitter().emit_module(self.symbol, params, result)
+        return EMITTERS[self.frontend]().emit_module(self.symbol, params, result)
 
     def mlir(self, *arrays: np.ndarray) -> str:
         """The IR after the pass pipeline, as handed to the backend."""
@@ -163,12 +188,17 @@ class JitFunction:
                 f"{self.name}({', '.join(map(str, params))}) =\n  {result}\n",
                 ".txt",
             )
-        module = LoopEmitter().emit_module(self.symbol, params, result)
+        module = EMITTERS[self.frontend]().emit_module(self.symbol, params, result)
         if dump:
             dump.stage("emitted", to_text(module))
         # 2. Middle-end optimization
         run_passes(ctx, module, self.passes, dump)
         module.verify()
+        if self.frontend == "algeco" and on_tensors(module):
+            # Not bufferized: nothing to compile, the interpreter runs it.
+            if dump:
+                dump.log("still on tensors: not compiled, interpreted")
+            return Compiled(None, result.shape, to_text(module), "", module)
         # 3. Backend code generation.
         llvm_ir = to_llvm_ir(module, dump)
         if dump:
@@ -186,6 +216,7 @@ class JitFunction:
             out_shape=result.shape,
             mlir=to_text(module),
             llvm_ir=llvm_ir,
+            module=module,
         )
 
     def open_dump(self, shapes: Shapes) -> Dump | None:
@@ -201,6 +232,7 @@ class JitFunction:
         )
         dump.log(f"{self.name}({args})")
         dump.log(f"passes: {self.passes or '(none)'}")
+        dump.log(f"frontend: {self.frontend}")
         dump.log(f"llvm_vectorize: {self.llvm_vectorize}")
         dump.log("")
         dump.log(f"{'total':>10}  {'stage':>10}  output")
@@ -208,6 +240,8 @@ class JitFunction:
 
     def __call__(self, *arrays: np.ndarray) -> np.ndarray:
         compiled = self.compile(*arrays)
+        if compiled.function is None:
+            return interpret(compiled.module, *arrays)
         inputs = as_buffers(arrays)
         out = np.empty(compiled.out_shape, dtype=np.float32)  # never aliases inputs
         compiled.function(*inputs, out)
@@ -220,8 +254,9 @@ def jit(
     passes: str = "",
     llvm_vectorize: bool = False,
     dump: str | Path | None = None,
+    frontend: str = "loops",
 ):
     """Decorator; use as `@jit` or `@jit(passes="...", dump="dump/")`."""
     if fn is None:
-        return lambda f: JitFunction(f, passes, llvm_vectorize, dump)
-    return JitFunction(fn, passes, llvm_vectorize, dump)
+        return lambda f: JitFunction(f, passes, llvm_vectorize, dump, frontend)
+    return JitFunction(fn, passes, llvm_vectorize, dump, frontend)

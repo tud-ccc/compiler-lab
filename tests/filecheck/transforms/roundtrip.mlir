@@ -1,6 +1,17 @@
-// RUN: algeco %s | filecheck %s
+// RUN: algeco %s --split-input-file | filecheck %s
 
-func.func @relu(%x: memref<4xf32>, %out: memref<4xf32>) {
+// CHECK-LABEL: func.func @loops_on_buffers_round_trip
+// CHECK-SAME:    (%[[X:.*]]: memref<4xf32>, %[[OUT:.*]]: memref<4xf32>)
+// CHECK-DAG:     %[[ZERO:.*]] = arith.constant 0.000000e+00 : f32
+// CHECK-DAG:     %[[C0:.*]] = arith.constant 0 : index
+// CHECK-DAG:     %[[C1:.*]] = arith.constant 1 : index
+// CHECK-DAG:     %[[C4:.*]] = arith.constant 4 : index
+// CHECK:         scf.for %[[I:.*]] = %[[C0]] to %[[C4]] step %[[C1]] {
+// CHECK-NEXT:      %[[V:.*]] = memref.load %[[X]][%[[I]]] : memref<4xf32>
+// CHECK-NEXT:      %[[R:.*]] = arith.maximumf %[[V]], %[[ZERO]] : f32
+// CHECK-NEXT:      memref.store %[[R]], %[[OUT]][%[[I]]] : memref<4xf32>
+// CHECK-NEXT:    }
+func.func @loops_on_buffers_round_trip(%x: memref<4xf32>, %out: memref<4xf32>) {
   %zero = arith.constant 0.000000e+00 : f32
   %c0 = arith.constant 0 : index
   %c4 = arith.constant 4 : index
@@ -12,8 +23,3 @@ func.func @relu(%x: memref<4xf32>, %out: memref<4xf32>) {
   }
   func.return
 }
-
-// CHECK:      func.func @relu
-// CHECK:        scf.for %{{.*}} = %c0 to %c4 step %c1 {
-// CHECK-NEXT:     %{{.*}} = memref.load %x[%{{.*}}] : memref<4xf32>
-// CHECK-NEXT:     %{{.*}} = arith.maximumf

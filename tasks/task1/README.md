@@ -1,11 +1,11 @@
 # Task 1: loop optimizations
 
-Three passes on the loops the frontend emits, built on the pass of
-the interchange homework:
+Three passes on the loops the frontend emits, built on the interchange pass of
+homework 2:
 
 | Pass | File | You write |
 |---|---|---|
-| `algeco-interchange` | `src/algeco/transforms/interchange.py` | (the interchange homework) |
+| `algeco-interchange` | `src/algeco/transforms/interchange.py` | (homework 2) |
 | `algeco-strip-mine`, `algeco-tile` | `src/algeco/transforms/tiling.py` | `strip_mine`, `tile` |
 | `algeco-fuse-loops` | `src/algeco/transforms/fusion.py` | `can_fuse`, `fuse`, `forward_stores`, `is_dead_intermediate` |
 
@@ -20,9 +20,9 @@ pixi run task1 --batch 1024        # a batch whose buffers don't fit in the cach
 pixi run task1 --passes 'algeco-interchange,algeco-tile{sizes=16,16,64}'
 ```
 
-The testbed compiles the MLP once per stage and reports, for every pass of
-the stage, whether it changed the IR, whether the result is still
-**bit-identical** to the baseline, and the speedup:
+The testbed compiles the MLP once per stage and reports which passes of the
+stage left the IR unchanged, whether the result is still **bit-identical** to
+the baseline, the number of buffers the code allocates, and the speedup:
 
 | Stage | Pipeline |
 |---|---|
@@ -34,9 +34,9 @@ the stage, whether it changed the IR, whether the result is still
 | `fuse, then tile` | `algeco-fuse-loops,algeco-interchange,algeco-tile` |
 | `tile, then fuse` | `algeco-interchange,algeco-tile,algeco-fuse-loops` |
 
-A pass that says `no` didn't fire: either it isn't implemented yet, or its
-preconditions didn't hold on that IR (the last two stages are about exactly
-that). A stage that `FAILED` raised an exception: the message, and
+A pass listed under "passes without effect" didn't fire: either it isn't
+implemented yet, or its preconditions didn't hold on that IR (the last two
+stages are about exactly that). A stage that `FAILED` raised an exception: the message, and
 `compile.log` in its dump, say where.
 
 The IR after every pass is in `tasks/task1/out/<stage>/mlp_<shapes>/`:

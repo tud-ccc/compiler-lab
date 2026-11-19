@@ -5,9 +5,11 @@ Examples::
     algeco input.mlir -p algeco-interchange
     algeco input.mlir --emit=llvm -o out.ll
     algeco input.mlir --emit=obj --target=riscv64-unknown-linux-gnu -o out.o
+    algeco tests.mlir --split-input-file -p canonicalize
 """
 
 import argparse
+import re
 import sys
 
 from algeco.backend import compile_llvm_ir
@@ -36,9 +38,33 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="enable LLVM's own vectorizers (off by default: vectorizing is our job)",
     )
     p.add_argument(
+        "--split-input-file",
+        action="store_true",
+        help="process the chunks between `// -----` lines separately (--emit=mlir)",
+    )
+    p.add_argument(
         "--list-passes", action="store_true", help="list available passes and exit"
     )
     return p.parse_args(argv)
+
+
+SPLIT_MARKER = "// -----\n"
+SPLIT = re.compile(r"^// -----[ \t]*\n?", re.MULTILINE)
+
+
+def process(src: str, args: argparse.Namespace) -> str | bytes:
+    """Parse `src`, run the passes, and produce what `--emit` asks for."""
+    ctx = make_context()
+    module = parse_module(ctx, src, args.input)
+    run_passes(ctx, module, args.passes)
+    if args.emit == "mlir":
+        return to_text(module)
+    llvm_ir = to_llvm_ir(module)
+    if args.emit == "llvm":
+        return llvm_ir
+    return compile_llvm_ir(
+        llvm_ir, kind=args.emit, target=args.target, llvm_vectorize=args.llvm_vectorize
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,25 +75,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     src = sys.stdin.read() if args.input == "-" else open(args.input).read()
-    ctx = make_context()
-    module = parse_module(ctx, src, args.input)
-
-    run_passes(ctx, module, args.passes)
-
-    if args.emit == "mlir":
-        out: str | bytes = to_text(module)
-    else:
-        llvm_ir = to_llvm_ir(module)
-        out = (
-            llvm_ir
-            if args.emit == "llvm"
-            else compile_llvm_ir(
-                llvm_ir,
-                kind=args.emit,
-                target=args.target,
-                llvm_vectorize=args.llvm_vectorize,
-            )
+    if args.split_input_file:
+        if args.emit != "mlir":
+            raise SystemExit("algeco: --split-input-file only works with --emit=mlir")
+        out: str | bytes = SPLIT_MARKER.join(
+            process(chunk, args) for chunk in SPLIT.split(src)
         )
+    else:
+        out = process(src, args)
 
     if args.output == "-":
         if isinstance(out, bytes):

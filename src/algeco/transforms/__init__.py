@@ -32,6 +32,31 @@ def _algeco_passes() -> dict[str, Callable[[], type[ModulePass]]]:
 
         return FuseLoopsPass
 
+    def generalize():
+        from algeco.transforms.generalize import GeneralizePass
+
+        return GeneralizePass
+
+    def fuse_generic():
+        from algeco.transforms.fuse_generic import FuseGenericPass
+
+        return FuseGenericPass
+
+    def bufferize():
+        from algeco.transforms.bufferize import BufferizePass
+
+        return BufferizePass
+
+    def lower_to_loops():
+        from algeco.transforms.lower_to_loops import LowerToLoopsPass
+
+        return LowerToLoopsPass
+
+    def to_linalg():
+        from algeco.transforms.to_linalg import AlgecoToLinalgPass
+
+        return AlgecoToLinalgPass
+
     def vectorize():
         from algeco.transforms.vectorize import VectorizeLoopsPass
 
@@ -42,6 +67,11 @@ def _algeco_passes() -> dict[str, Callable[[], type[ModulePass]]]:
         "algeco-strip-mine": strip_mine,
         "algeco-tile": tiling,
         "algeco-fuse-loops": fusion,
+        "algeco-generalize": generalize,
+        "algeco-fuse": fuse_generic,
+        "algeco-bufferize": bufferize,
+        "algeco-lower-to-loops": lower_to_loops,
+        "algeco-to-linalg": to_linalg,
         "algeco-vectorize": vectorize,
     }
 

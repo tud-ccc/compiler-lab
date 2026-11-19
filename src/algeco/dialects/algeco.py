@@ -1,0 +1,380 @@
+"""The `algeco` dialect: the frontend's operations on tensors.
+
+The named operations (`add`, `max`, `matmul`, `broadcast`) take tensors and
+return new tensors. `algeco.generic` describes any of them as a loop nest, on
+tensors or on buffers. All operations work on float and integer elements.
+"""
+
+from collections.abc import Sequence
+from typing import ClassVar
+
+from xdsl.dialect_interfaces.constant_materialization import (
+    ConstantMaterializationInterface,
+)
+from xdsl.dialects import arith
+from xdsl.dialects.builtin import (
+    AffineMapAttr,
+    ArrayAttr,
+    DenseIntOrFPElementsAttr,
+    MemRefType,
+    ShapedType,
+    StringAttr,
+    TensorType,
+)
+from xdsl.interfaces import HasFolderInterface
+from xdsl.ir import Attribute, Dialect, Region, SSAValue
+from xdsl.ir.affine import AffineConstantExpr, AffineDimExpr, AffineMap  # noqa: F401
+from xdsl.irdl import (
+    IRDLOperation,
+    ParsePropInAttrDict,
+    VarConstraint,
+    base,
+    irdl_op_definition,
+    operand_def,
+    opt_result_def,
+    prop_def,
+    region_def,
+    result_def,
+    traits_def,
+    var_operand_def,
+)
+from xdsl.pattern_rewriter import RewritePattern
+from xdsl.traits import (
+    EffectInstance,
+    HasCanonicalizationPatternsTrait,
+    HasParent,
+    IsTerminator,
+    MemoryEffect,
+    MemoryEffectKind,
+    Pure,
+)
+from xdsl.utils.exceptions import VerifyException
+
+# constant_value and maximum_of_arrays are for MaxOp.fold_constants.
+from algeco.scalar import constant_value, is_numeric, maximum_of_arrays  # noqa: F401
+
+
+def check_element_types(op: IRDLOperation) -> None:
+    """All operands and results have the same element type, a float or an integer."""
+    types = {v.type.get_element_type() for v in (*op.operands, *op.results)}
+    if len(types) != 1:
+        raise VerifyException(f"'{op.name}': operands of different element types")
+    if not is_numeric(types.pop()):
+        raise VerifyException(f"'{op.name}' works on float and integer tensors")
+
+
+class MaxCanonicalization(HasCanonicalizationPatternsTrait):
+    @classmethod
+    def get_canonicalization_patterns(cls) -> tuple[RewritePattern, ...]:
+        from algeco.transforms.canonicalize_algeco import (
+            HoistBroadcastOutOfMax,
+            ReassociateMax,
+        )
+
+        return (ReassociateMax(), HoistBroadcastOutOfMax())
+
+
+@irdl_op_definition
+class AddOp(IRDLOperation):
+    """Elementwise `lhs + rhs`, on two tensors of the same shape."""
+
+    name = "algeco.add"
+
+    T: ClassVar = VarConstraint("T", base(TensorType))
+    lhs = operand_def(T)
+    rhs = operand_def(T)
+    result = result_def(T)
+
+    traits = traits_def(Pure())
+    assembly_format = "$lhs `,` $rhs attr-dict `:` type($result)"
+
+    def __init__(self, lhs, rhs):
+        super().__init__(operands=[lhs, rhs], result_types=[lhs.type])
+
+    def verify_(self) -> None:
+        check_element_types(self)
+
+
+@irdl_op_definition
+class MaxOp(IRDLOperation, HasFolderInterface):
+    """Elementwise `max(lhs, rhs)` on tensors of the same shape (`arith.maximumf` on
+    floats, `arith.maxsi` on integers)."""
+
+    name = "algeco.max"
+
+    T: ClassVar = VarConstraint("T", base(TensorType))
+    lhs = operand_def(T)
+    rhs = operand_def(T)
+    result = result_def(T)
+
+    traits = traits_def(Pure(), MaxCanonicalization())
+    assembly_format = "$lhs `,` $rhs attr-dict `:` type($result)"
+
+    def __init__(self, lhs, rhs):
+        super().__init__(operands=[lhs, rhs], result_types=[lhs.type])
+
+    def verify_(self) -> None:
+        check_element_types(self)
+
+    def fold(self) -> Sequence[SSAValue | Attribute] | None:
+        """Return an existing value or a constant for the result, or None."""
+        if self.lhs == self.rhs:  # max(a, a) = a, also for NaN and signed zeros
+            return [self.lhs]
+        return self.fold_constants()
+
+    def fold_constants(self) -> Sequence[Attribute] | None:
+        """max(c1, c2) -> c, computed at compile time, if both operands are constants.
+
+        Returns a list with one `DenseIntOrFPElementsAttr` of the result type, or
+        None if an operand is not a constant.
+        """
+        return None
+
+
+@irdl_op_definition
+class MatmulOp(IRDLOperation):
+    """Matrix product (m, p) x (p, n) -> (m, n), starting from zero.
+
+    Operands `lhs` and `rhs`, result `result`, no side effects. Syntax::
+
+        %0 = algeco.matmul %a, %b
+               : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+
+    `MatmulOp(lhs, rhs)` computes the result type. The verifier checks that
+    the operands and the result have the same element type, are 2-d tensors,
+    that the inner dimensions match (the message contains "mismatch"), and
+    that the result has shape (m, n).
+    """
+
+    name = "algeco.matmul"
+
+
+@irdl_op_definition
+class BroadcastOp(IRDLOperation):
+    """Broadcast a tensor to a larger shape, following NumPy's rules.
+
+    Operand `input`, result `result`, no side effects. Syntax::
+
+        %1 = algeco.broadcast %b : tensor<256xf32> -> tensor<8x256xf32>
+
+    `BroadcastOp(input, shape)` takes the target shape. The verifier checks
+    the element types and that the input shape broadcasts to the result shape.
+    """
+
+    name = "algeco.broadcast"
+
+
+# ---------------------------------------------------------------------------
+# Part 2: the generic operation
+# ---------------------------------------------------------------------------
+
+PARALLEL, REDUCTION = "parallel", "reduction"
+
+
+class GenericMemoryEffect(MemoryEffect):
+    """No side effects on tensors; on buffers, reads and writes memory."""
+
+    @classmethod
+    def get_effects(cls, op):
+        assert isinstance(op, GenericOp)
+        if isinstance(op.output.type, TensorType):
+            return frozenset()
+        return frozenset(
+            {
+                EffectInstance(MemoryEffectKind.READ),
+                EffectInstance(MemoryEffectKind.WRITE),
+            }
+        )
+
+
+@irdl_op_definition
+class GenericOp(IRDLOperation):
+    """A loop nest, described by indexing maps and a scalar body.
+
+    The matrix product, on tensors::
+
+        %r = algeco.generic ins(%x, %w : tensor<8x64xf32>, tensor<64x256xf32>)
+               outs(%init : tensor<8x256xf32>)
+               attributes {indexing_maps = [affine_map<(i, j, k) -> (i, k)>,
+                                            affine_map<(i, j, k) -> (k, j)>,
+                                            affine_map<(i, j, k) -> (i, j)>],
+                           iterator_types = ["parallel", "parallel", "reduction"]} {
+        ^bb0(%a: f32, %b: f32, %acc: f32):
+          %p = arith.mulf %a, %b : f32
+          %s = arith.addf %acc, %p : f32
+          algeco.yield %s : f32
+        } -> tensor<8x256xf32>
+
+    - `iterator_types`: "parallel" or "reduction", one per loop.
+    - `indexing_maps`: one per operand, inputs first, then the output. The map
+      of an operand gives the element that an iteration reads or writes.
+    - The body gets one element of every operand, the output's current value
+      last, and yields the new value of the output element.
+
+    The sizes of the loops come from the operands. A reduction adds up its
+    terms in the order of its dimensions. On tensors the op returns a new
+    tensor of the output's type; on memrefs it writes into the output and has
+    no result.
+    """
+
+    name = "algeco.generic"
+
+    inputs = var_operand_def(base(TensorType) | base(MemRefType))
+    output = operand_def(base(TensorType) | base(MemRefType))
+    result = opt_result_def(TensorType)
+
+    indexing_maps = prop_def(ArrayAttr[AffineMapAttr])
+    iterator_types = prop_def(ArrayAttr[StringAttr])
+
+    body = region_def("single_block")
+
+    traits = traits_def(GenericMemoryEffect())
+    irdl_options = (ParsePropInAttrDict(),)
+    assembly_format = (
+        "(`ins` `(` $inputs^ `:` type($inputs) `)`)? "
+        "`outs` `(` $output `:` type($output) `)` "
+        "attr-dict-with-keyword $body (`->` type($result)^)?"
+    )
+
+    def __init__(
+        self,
+        inputs: Sequence[SSAValue],
+        output: SSAValue,
+        indexing_maps: Sequence[AffineMap],
+        iterator_types: Sequence[str],
+        body: Region,
+    ):
+        result_types = [output.type] if isinstance(output.type, TensorType) else []
+        super().__init__(
+            operands=[inputs, output],
+            result_types=[result_types],
+            properties={
+                "indexing_maps": ArrayAttr([AffineMapAttr(m) for m in indexing_maps]),
+                "iterator_types": ArrayAttr([StringAttr(t) for t in iterator_types]),
+            },
+            regions=[body],
+        )
+
+    def verify_(self) -> None:
+        """Check what the field definitions cannot express."""
+        self.verify_operands()
+        self.verify_maps()
+        self.verify_body()
+
+    def verify_operands(self) -> None:
+        """Check the operand kinds, the result and the iterator types."""
+        operands = [*self.inputs, self.output]
+        on_tensors = isinstance(self.output.type, TensorType)
+        kind = TensorType if on_tensors else MemRefType
+        if not all(isinstance(v.type, kind) for v in operands):
+            raise VerifyException(
+                "'algeco.generic': operands must be all tensors or all memrefs"
+            )
+        if on_tensors != (self.result is not None):
+            raise VerifyException(
+                "'algeco.generic' has a result on tensors and none on memrefs"
+            )
+        if self.result is not None and self.result.type != self.output.type:
+            raise VerifyException(
+                "'algeco.generic': the result must have the type of the output"
+            )
+        for t in self.iterators():
+            if t not in (PARALLEL, REDUCTION):
+                raise VerifyException(f"'algeco.generic': unknown iterator type '{t}'")
+
+    def verify_maps(self) -> None:
+        """Check the indexing maps. Raise a `VerifyException` if one rule fails:
+
+        - one map per operand
+        - each map has one dimension per iterator, no symbols, and one result
+          per dimension of its operand
+        - map results are dimensions or in-bounds constants
+        - every dimension appears alone as a result of some map, and all
+          operands agree on its size
+        - the output map has every parallel dimension exactly once, and
+          nothing else
+        """
+        pass
+
+    def verify_body(self) -> None:
+        """Check the block arguments, the terminator, and values from above."""
+        block = self.body.block
+        elements = [v.type.get_element_type() for v in [*self.inputs, self.output]]
+        if [a.type for a in block.args] != elements:
+            raise VerifyException(
+                "'algeco.generic': the body needs one block argument per operand, "
+                "with its element type"
+            )
+        last = block.last_op
+        if not isinstance(last, YieldOp) or last.value.type != elements[-1]:
+            raise VerifyException(
+                "'algeco.generic': the body must end with an algeco.yield of the "
+                "output's element type"
+            )
+
+        # Only scalars may come from above.
+        for op in block.walk():
+            for value in op.operands:
+                if isinstance(value.type, ShapedType) and not self.is_ancestor(
+                    value.owner
+                ):
+                    raise VerifyException(
+                        "'algeco.generic': the body may only use scalars from above"
+                    )
+
+    def maps(self) -> list[AffineMap]:
+        """The indexing maps, inputs first, then the output."""
+        return [m.data for m in self.indexing_maps]
+
+    def iterators(self) -> list[str]:
+        """The iterator types, "parallel" or "reduction", one per dimension."""
+        return [t.data for t in self.iterator_types]
+
+    def loop_sizes(self) -> tuple[int, ...]:
+        """The size of every dimension of the iteration space."""
+        sizes: dict[int, int] = {}
+        for value, m in zip([*self.inputs, self.output], self.maps(), strict=True):
+            assert isinstance(value.type, ShapedType)
+            for expr, size in zip(m.results, value.type.get_shape(), strict=True):
+                if isinstance(expr, AffineDimExpr):
+                    sizes.setdefault(expr.position, size)
+        return tuple(sizes[d] for d in range(len(self.iterator_types)))
+
+
+@irdl_op_definition
+class YieldOp(IRDLOperation):
+    """Terminates a generic's body with the new value of the output element."""
+
+    name = "algeco.yield"
+
+    value = operand_def()
+
+    traits = traits_def(IsTerminator(), HasParent(GenericOp), Pure())
+    assembly_format = "$value attr-dict `:` type($value)"
+
+    def __init__(self, value: SSAValue):
+        super().__init__(operands=[value])
+
+
+class AlgecoConstants(ConstantMaterializationInterface):
+    """Turns constants returned by folders into `arith.constant`."""
+
+    def materialize_constant(self, value: Attribute, type: Attribute):
+        if isinstance(value, DenseIntOrFPElementsAttr) and value.type == type:
+            return arith.ConstantOp(value)
+        return None
+
+
+Algeco = Dialect(
+    "algeco",
+    [
+        AddOp,
+        MaxOp,
+        MatmulOp,
+        BroadcastOp,
+        GenericOp,
+        YieldOp,
+    ],
+    [],
+    [AlgecoConstants()],
+)
