@@ -39,9 +39,9 @@ from dataclasses import dataclass
 from itertools import permutations
 
 from xdsl.context import Context
-from xdsl.dialects import arith, builtin, scf  # noqa: F401  (for your code)
-from xdsl.dialects.builtin import IndexType, IntegerAttr  # noqa: F401
-from xdsl.ir import Block  # noqa: F401
+from xdsl.dialects import arith, builtin, scf
+from xdsl.dialects.builtin import IndexType, IntegerAttr
+from xdsl.ir import Block
 from xdsl.passes import ModulePass
 from xdsl.pattern_rewriter import (
     PatternRewriter,
@@ -49,12 +49,12 @@ from xdsl.pattern_rewriter import (
     RewritePattern,
     op_type_rewrite_pattern,
 )
-from xdsl.rewriter import InsertPoint  # noqa: F401
+from xdsl.rewriter import InsertPoint
 
 from algeco.transforms.interchange import (
     constant_index,
     extract_accesses,
-    interchange,  # noqa: F401
+    interchange,
     is_legal,
     perfect_nest,
     trip_counts,
@@ -81,7 +81,33 @@ def strip_mine(
     start of the body of `innermost`, the innermost loop of the nest (`loop`
     itself, if it has no inner loop).
     """
-    raise NotImplementedError
+    name = loop.body.block.args[0].name_hint or "i"
+    step = arith.ConstantOp(IntegerAttr(size, IndexType()))
+    step.result.name_hint = f"c{size}"
+    tile = scf.ForOp(loop.lb, loop.ub, step, [], Block(arg_types=[IndexType()]))
+    point = scf.ForOp(loop.lb, step, loop.step, [], Block(arg_types=[IndexType()]))
+    tile.body.block.args[0].name_hint = f"{name}{name}"
+    point.body.block.args[0].name_hint = f"{name}0"
+    index = arith.AddiOp(tile.body.block.args[0], point.body.block.args[0])
+    index.result.name_hint = name
+
+    # Move the old body into the point loop, then `%i = %ii + %i0` to the start
+    # of the innermost body: after the move, if `loop` was the innermost.
+    rewriter.inline_block(
+        loop.body.block, InsertPoint.at_end(point.body.block), arg_values=[index.result]
+    )
+    body = point.body.block if innermost is loop else innermost.body.block
+    rewriter.insert(index, InsertPoint.at_start(body))
+    tile.body.block.add_ops([point, scf.YieldOp()])
+    # The tile size goes before the whole nest: an operation in the body of
+    # an outer loop would make the nest imperfect.
+    outermost = loop
+    while isinstance(outermost.parent_op(), scf.ForOp):
+        outermost = outermost.parent_op()
+    rewriter.insert(step, InsertPoint.before(outermost))
+    rewriter.insert(tile, InsertPoint.before(loop))
+    rewriter.erase(loop)
+    return tile, point
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +123,25 @@ def tile(
     The order of the loops is kept: `i, j, k` with all three strip-mined gives
     `ii, jj, kk, i0, j0, k0`. Legality is the caller's business.
     """
-    raise NotImplementedError
+    innermost = nest[-1]
+    new_nest: list[scf.ForOp] = []
+    tile_loops: list[int] = []  # positions in new_nest
+    point_loops: list[int] = []
+    for loop, size, trip in zip(nest, sizes, trip_counts(nest), strict=True):
+        if strip_mined(size, trip):
+            outer, inner = strip_mine(loop, innermost, size, rewriter)
+            if loop is innermost:
+                innermost = inner
+            tile_loops.append(len(new_nest))
+            new_nest.append(outer)
+            point_loops.append(len(new_nest))
+            new_nest.append(inner)
+        else:
+            point_loops.append(len(new_nest))
+            new_nest.append(loop)
+    order = (*tile_loops, *point_loops)
+    if order != tuple(range(len(new_nest))):
+        interchange(new_nest, order, rewriter)
 
 
 # ---------------------------------------------------------------------------
