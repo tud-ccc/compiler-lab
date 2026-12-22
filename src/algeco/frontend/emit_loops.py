@@ -88,6 +88,7 @@ from algeco.frontend.expr import (
     Expr,
     MatMul,
     Maximum,
+    Transpose,
     Var,
 )
 
@@ -213,6 +214,19 @@ class LoopEmitter:
         (src,) = operands
         with self.loop_nest(node.shape) as ivs:
             x = self.load_broadcast(src, node.operand.shape, ivs)
+            self.builder.insert(memref.StoreOp.get(x, dest, ivs))
+
+    def visit_Transpose(
+        self, node: Transpose, operands: list[SSAValue], dest: SSAValue
+    ):
+        """dest[ivs] = src[ivs in the order of the operand's dimensions].
+
+        Dimension `r` of the result is dimension `permutation[r]` of the operand.
+        """
+        (src,) = operands
+        with self.loop_nest(node.shape) as ivs:
+            indices = [ivs[node.permutation.index(d)] for d in range(len(ivs))]
+            x = self.builder.insert(memref.LoadOp.get(src, indices)).res
             self.builder.insert(memref.StoreOp.get(x, dest, ivs))
 
     # ------------------------------------------------------------------

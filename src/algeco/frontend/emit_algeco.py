@@ -17,7 +17,13 @@ from xdsl.dialects.builtin import (
 from xdsl.ir import Block, Operation, Region, SSAValue
 from xdsl.rewriter import InsertPoint
 
-from algeco.dialects.algeco import AddOp, BroadcastOp, MatmulOp, MaxOp  # noqa: F401
+from algeco.dialects.algeco import (  # noqa: F401
+    AddOp,
+    BroadcastOp,
+    MatmulOp,
+    MaxOp,
+    TransposeOp,
+)
 from algeco.frontend.expr import (
     Add,
     Broadcast,
@@ -25,6 +31,7 @@ from algeco.frontend.expr import (
     Expr,
     MatMul,
     Maximum,
+    Transpose,
     Var,
 )
 
@@ -79,6 +86,11 @@ class AlgecoEmitter:
             operands = [self.emit(op) for op in node.operands]
             self.values[node] = visit(node, operands)
         return self.values[node]
+
+    # Task 3 (provided)
+    def visit_Transpose(self, node: Transpose, operands: list[SSAValue]) -> SSAValue:
+        (operand,) = operands
+        return self.builder.insert(TransposeOp(operand, node.permutation)).result
 
     def visit_Add(self, node: Add, operands: list[SSAValue]) -> SSAValue:
         lhs, rhs = operands

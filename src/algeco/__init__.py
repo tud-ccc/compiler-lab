@@ -9,7 +9,23 @@ Pipeline overview::
         -> machine code                                clang (native or RISC-V)
 """
 
-from algeco.frontend import broadcast_to, jit, matmul, maximum, relu
+from algeco.frontend import (
+    broadcast_to,
+    jit,
+    linear,
+    matmul,
+    maximum,
+    relu,
+    transpose,
+)
 
 __version__ = "0.1.0"
-__all__ = ["broadcast_to", "jit", "matmul", "maximum", "relu"]
+__all__ = [
+    "broadcast_to",
+    "jit",
+    "linear",
+    "matmul",
+    "maximum",
+    "relu",
+    "transpose",
+]

@@ -173,6 +173,8 @@ class GeneralizePass(ModulePass):
     name = "algeco-generalize"
 
     def apply(self, ctx: Context, op: builtin.ModuleOp) -> None:
+        from algeco.transforms.transposes import GeneralizeTranspose  # Task 3
+
         PatternRewriteWalker(
             GreedyRewritePatternApplier(
                 [
@@ -180,6 +182,7 @@ class GeneralizePass(ModulePass):
                     GeneralizeMax(),
                     GeneralizeMatmul(),
                     GeneralizeBroadcast(),
+                    GeneralizeTranspose(),
                 ]
             ),
             apply_recursively=False,

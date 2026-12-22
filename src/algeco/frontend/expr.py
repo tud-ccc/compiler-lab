@@ -62,6 +62,11 @@ class Expr:
     def __rmatmul__(self, other) -> Expr:
         return MatMul(other, self)
 
+    @property
+    def T(self) -> Expr:
+        """The transpose, as NumPy's `a.T`: the order of the dimensions reversed."""
+        return transpose(self)
+
     # NumPy calls these when one of the arguments is an `Expr`, e.g. in
     # `np.maximum(e, 0)` or `array @ e`, so that they build a tree as well.
 
@@ -79,6 +84,8 @@ class Expr:
     def __array_function__(self, func, types, args, kwargs):
         if func is np.broadcast_to and not kwargs:
             return broadcast_to(*args)
+        if func is np.transpose:
+            return transpose(*args, **kwargs)
         raise TypeError(
             f"algeco does not support np.{func.__name__}{unsupported_hint()}"
         )
@@ -86,8 +93,8 @@ class Expr:
 
 def unsupported_hint() -> str:
     return (
-        " (supported: +, @, relu, maximum, broadcast_to, np.add, np.matmul,"
-        " np.maximum, np.broadcast_to)"
+        " (supported: +, @, .T, relu, maximum, broadcast_to, transpose, linear,"
+        " np.add, np.matmul, np.maximum, np.broadcast_to, np.transpose)"
     )
 
 
@@ -211,6 +218,38 @@ class Broadcast(Expr):
 
 
 @dataclass(eq=False)
+class Transpose(Expr):
+    """The dimensions of an operand in another order, like `np.transpose`.
+
+    `permutation[r]` is the dimension of the operand that becomes dimension `r`
+    of the result: `result[i0, i1] = operand[i1, i0]` for `(1, 0)`. Create it
+    with `transpose` or `.T`.
+    """
+
+    operand: Expr
+    permutation: tuple[int, ...]
+    shape: tuple[int, ...] = field(init=False)
+
+    def __post_init__(self):
+        self.operand = as_expr(self.operand)
+        self.permutation = tuple(int(p) for p in self.permutation)
+        rank = len(self.operand.shape)
+        if sorted(self.permutation) != list(range(rank)):
+            raise ValueError(
+                f"{self.permutation} is not a permutation of the {rank} dimensions"
+                f" of shape {self.operand.shape}"
+            )
+        self.shape = tuple(self.operand.shape[p] for p in self.permutation)
+
+    @property
+    def operands(self) -> tuple[Expr, ...]:
+        return (self.operand,)
+
+    def __str__(self) -> str:
+        return f"transpose({self.operand}, {self.permutation})"
+
+
+@dataclass(eq=False)
 class Elementwise(Expr):
     """An elementwise operation on two operands of the same shape.
 
@@ -270,6 +309,28 @@ def broadcast_to(x, shape) -> Expr:
     if isinstance(x, Broadcast):  # broadcast(broadcast(y)) = broadcast(y)
         x = x.operand
     return Broadcast(x, shape)
+
+
+def transpose(x, axes=None) -> Expr:
+    """`x` with its dimensions in the order `axes` (like `np.transpose`).
+
+    Without `axes`, the order is reversed: a matrix is transposed. Arrays
+    become constants first, so the compiler sees the transpose of a constant
+    (unlike `w.T` on a NumPy array, which NumPy computes right away).
+    """
+    x = as_expr(x)
+    if axes is None:
+        axes = tuple(reversed(range(len(x.shape))))
+    return Transpose(x, tuple(axes))
+
+
+def linear(x, w, b) -> Expr:
+    """`x @ w.T + b`, as PyTorch's `torch.nn.functional.linear`.
+
+    `w` is stored as PyTorch stores the weights of `nn.Linear`: one row per
+    output, shape (out_features, in_features).
+    """
+    return Add(MatMul(x, transpose(w)), b)
 
 
 def maximum(a, b) -> Expr:

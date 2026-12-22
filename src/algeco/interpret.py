@@ -146,5 +146,6 @@ OPS: dict[str, Callable[..., np.ndarray]] = {
     "algeco.max": lambda op, a, b: maximum_of_arrays(a, b),
     "algeco.matmul": matmul,
     "algeco.broadcast": broadcast,
+    "algeco.transpose": lambda op, a: np.transpose(a, op.perm()).copy(),
     "tensor.empty": lambda op: empty(op.results[0].type),
 }

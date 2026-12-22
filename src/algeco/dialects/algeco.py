@@ -15,11 +15,13 @@ from xdsl.dialects import arith
 from xdsl.dialects.builtin import (
     AffineMapAttr,
     ArrayAttr,
+    DenseArrayBase,
     DenseIntOrFPElementsAttr,
     MemRefType,
     ShapedType,
     StringAttr,
     TensorType,
+    i64,
 )
 from xdsl.interfaces import HasFolderInterface
 from xdsl.ir import Attribute, Dialect, Region, SSAValue
@@ -356,6 +358,93 @@ class YieldOp(IRDLOperation):
         super().__init__(operands=[value])
 
 
+# ---------------------------------------------------------------------------
+# Task 3: the transpose
+# ---------------------------------------------------------------------------
+
+
+class TransposeCanonicalization(HasCanonicalizationPatternsTrait):
+    @classmethod
+    def get_canonicalization_patterns(cls) -> tuple[RewritePattern, ...]:
+        from algeco.transforms.transposes import ComposeTransposes
+
+        return (ComposeTransposes(),)
+
+
+@irdl_op_definition
+class TransposeOp(IRDLOperation, HasFolderInterface):
+    """The dimensions of a tensor in another order, like `np.transpose`.
+
+    Dimension `r` of the result is dimension `permutation[r]` of the input::
+
+        %wt = algeco.transpose %w {permutation = array<i64: 1, 0>}
+                : tensor<256x10xf32> -> tensor<10x256xf32>
+
+    so `%wt[j, k] = %w[k, j]`. `TransposeOp(input, permutation)` computes the
+    result type.
+
+    The folder only removes a transpose that changes nothing (the identity
+    permutation). Folding the transpose of a constant changes how the constant
+    is stored, a decision: `algeco-fold-constants` does it, with
+    `fold_constants`, after the layout pass.
+    """
+
+    name = "algeco.transpose"
+
+    input = operand_def(TensorType)
+    result = result_def(TensorType)
+    permutation = prop_def(DenseArrayBase.constr(i64))
+
+    traits = traits_def(Pure(), TransposeCanonicalization())
+    irdl_options = (ParsePropInAttrDict(),)
+    assembly_format = "$input attr-dict `:` type($input) `->` type($result)"
+
+    def __init__(self, input: SSAValue, permutation: Sequence[int]):
+        assert isinstance(input.type, TensorType)
+        shape = input.type.get_shape()
+        result = TensorType(input.type.element_type, [shape[p] for p in permutation])
+        super().__init__(
+            operands=[input],
+            result_types=[result],
+            properties={"permutation": DenseArrayBase.from_list(i64, permutation)},
+        )
+
+    def perm(self) -> tuple[int, ...]:
+        """The permutation, as a tuple of ints."""
+        return tuple(self.permutation.get_values())
+
+    def verify_(self) -> None:
+        check_element_types(self)
+        source = self.input.type.get_shape()
+        perm = self.perm()
+        if sorted(perm) != list(range(len(source))):
+            raise VerifyException(
+                f"'algeco.transpose': {list(perm)} is not a permutation of the "
+                f"{len(source)} dimensions of the input"
+            )
+        expected = tuple(source[p] for p in perm)
+        if self.result.type.get_shape() != expected:
+            raise VerifyException(
+                f"'algeco.transpose': result must be {'x'.join(map(str, expected))}"
+            )
+
+    def fold(self) -> Sequence[SSAValue | Attribute] | None:
+        """transpose(x) -> x, if the permutation is the identity."""
+        if self.perm() == tuple(range(len(self.perm()))):
+            return [self.input]
+        return None
+
+    def fold_constants(self) -> Sequence[Attribute] | None:
+        """The transposed constant, if the input is a constant; None otherwise.
+
+        Called by `algeco-fold-constants`, not by the folder (see above). Your
+        code is `fold_transpose` in `transforms/transposes.py`.
+        """
+        from algeco.transforms.transposes import fold_transpose
+
+        return fold_transpose(self)
+
+
 class AlgecoConstants(ConstantMaterializationInterface):
     """Turns constants returned by folders into `arith.constant`."""
 
@@ -374,6 +463,7 @@ Algeco = Dialect(
         BroadcastOp,
         GenericOp,
         YieldOp,
+        TransposeOp,
     ],
     [],
     [AlgecoConstants()],

@@ -57,6 +57,21 @@ def _algeco_passes() -> dict[str, Callable[[], type[ModulePass]]]:
 
         return AlgecoToLinalgPass
 
+    def fold_constants():
+        from algeco.transforms.transposes import FoldConstantsPass
+
+        return FoldConstantsPass
+
+    def fuse_copies():
+        from algeco.transforms.fuse_copies import FuseCopiesPass
+
+        return FuseCopiesPass
+
+    def layout():
+        from algeco.transforms.layout import LayoutPass
+
+        return LayoutPass
+
     def vectorize():
         from algeco.transforms.vectorize import VectorizeLoopsPass
 
@@ -72,6 +87,9 @@ def _algeco_passes() -> dict[str, Callable[[], type[ModulePass]]]:
         "algeco-bufferize": bufferize,
         "algeco-lower-to-loops": lower_to_loops,
         "algeco-to-linalg": to_linalg,
+        "algeco-fold-constants": fold_constants,
+        "algeco-fuse-copies": fuse_copies,
+        "algeco-layout": layout,
         "algeco-vectorize": vectorize,
     }
 
