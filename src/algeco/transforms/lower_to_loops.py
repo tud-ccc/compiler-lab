@@ -92,7 +92,14 @@ def apply_map(
     A dimension result is the loop variable of that dimension, a constant
     result an index constant, inserted at `at`.
     """
-    raise NotImplementedError
+    indices = []
+    for expr in m.results:
+        if isinstance(expr, AffineDimExpr):
+            indices.append(ivs[expr.position])
+        else:
+            assert isinstance(expr, AffineConstantExpr)
+            indices.append(index_constant(expr.value, rewriter, at))
+    return indices
 
 
 class LowerGeneric(RewritePattern):
@@ -106,7 +113,26 @@ class LowerGeneric(RewritePattern):
     def match_and_rewrite(self, op: GenericOp, rewriter: PatternRewriter) -> None:
         if not isinstance(op.output.type, MemRefType):
             return
-        raise NotImplementedError
+        block = op.body.block
+        operands = [*op.inputs, op.output]
+        maps = op.maps()
+        with loop_nest(op.loop_sizes(), op, rewriter) as (ivs, at):
+            # Load the elements the body uses, and only those.
+            for value, m, arg in zip(operands, maps, block.args, strict=True):
+                if arg.uses:
+                    indices = apply_map(m, ivs, rewriter, at)
+                    load = memref.LoadOp.get(value, indices)
+                    rewriter.insert(load, at)
+                    rewriter.replace_all_uses_with(arg, load.res)
+            # The body, then the store of the yielded value.
+            yield_op = block.last_op
+            assert isinstance(yield_op, YieldOp)
+            rewriter.inline_block(block, at)
+            indices = apply_map(maps[-1], ivs, rewriter, InsertPoint.before(yield_op))
+            rewriter.replace(
+                yield_op, memref.StoreOp.get(yield_op.value, op.output, indices)
+            )
+        rewriter.erase(op)
 
 
 @dataclass(frozen=True)

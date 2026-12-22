@@ -172,7 +172,20 @@ def can_fuse(
     all accesses to such a buffer must reduce to the same pattern, and the
     pattern must mention every loop below `depth`.
     """
-    return False
+    written = {a.buffer for a in [*producer, *consumer] if a.is_write}
+    touched_by_both = {a.buffer for a in producer} & {a.buffer for a in consumer}
+    for buffer in written & touched_by_both:
+        patterns = {
+            common_loops(a.dims, depth)
+            for a in [*producer, *consumer]
+            if a.buffer == buffer
+        }
+        if len(patterns) != 1:
+            return False
+        (pattern,) = patterns
+        if not all(loop in pattern for loop in range(depth)):
+            return False
+    return True
 
 
 def is_dead_intermediate(buffer: SSAValue) -> bool:
@@ -183,7 +196,16 @@ def is_dead_intermediate(buffer: SSAValue) -> bool:
     are read-only), and its remaining uses (`buffer.uses`, each with an
     `.operation`) must be stores into it and its dealloc.
     """
-    return False
+    if not isinstance(buffer.owner, memref.AllocOp):
+        return False
+    for use in buffer.uses:
+        op = use.operation
+        if (
+            not isinstance(op, memref.DeallocOp | memref.StoreOp)
+            or op.memref is not buffer
+        ):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +227,13 @@ def fuse(
     (all but its `scf.yield`) move before the producer's `scf.yield` at that
     depth; then the consumer's outermost loop is erased.
     """
-    raise NotImplementedError
+    for p, c in zip(producer[:depth], consumer[:depth], strict=True):
+        rewriter.replace_all_uses_with(c.body.block.args[0], p.body.block.args[0])
+    target = producer[depth - 1].body.block
+    source = consumer[depth - 1].body.block
+    rewriter.erase(source.last_op)  # its scf.yield; the target keeps its own
+    rewriter.inline_block(source, InsertPoint.before(target.last_op))
+    rewriter.erase(consumer[0])
 
 
 def forward_stores(block: Block, rewriter: PatternRewriter) -> None:
@@ -218,7 +246,18 @@ def forward_stores(block: Block, rewriter: PatternRewriter) -> None:
     into the buffer replaces what we remember about it, and a nested loop
     (which may store anything) forgets everything.
     """
-    pass
+    stored: dict[tuple[SSAValue, tuple[SSAValue, ...]], SSAValue] = {}
+    for op in list(block.ops):
+        if isinstance(op, memref.StoreOp):
+            for key in [k for k in stored if k[0] is op.memref]:
+                del stored[key]
+            stored[op.memref, tuple(op.indices)] = op.value
+        elif isinstance(op, memref.LoadOp):
+            value = stored.get((op.memref, tuple(op.indices)))
+            if value is not None:
+                rewriter.replace(op, [], [value])
+        elif isinstance(op, scf.ForOp):
+            stored.clear()
 
 
 def remove_dead_buffers(nest: scf.ForOp, rewriter: PatternRewriter) -> None:

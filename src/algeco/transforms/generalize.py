@@ -140,7 +140,35 @@ class GeneralizeMatmul(RewritePattern):
 
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: MatmulOp, rewriter: PatternRewriter) -> None:
-        raise NotImplementedError
+        type = op.result.type
+        element = type.element_type
+        fill = GenericOp(
+            inputs=[],
+            output=empty(type, rewriter),
+            indexing_maps=[identity(2)],
+            iterator_types=[PARALLEL, PARALLEL],
+            body=body(element, 1, lambda emit, args: emit(scalar.zero(element)).result),
+        )
+        rewriter.insert(fill)
+
+        def multiply_add(emit, args):
+            a, b, acc = args
+            product = emit(scalar.mul(a, b)).result
+            return emit(scalar.add(acc, product)).result
+
+        i, j, k = (AffineExpr.dimension(d) for d in range(3))
+        generic = GenericOp(
+            inputs=[op.lhs, op.rhs],
+            output=fill.result,
+            indexing_maps=[
+                AffineMap(3, 0, (i, k)),
+                AffineMap(3, 0, (k, j)),
+                AffineMap(3, 0, (i, j)),
+            ],
+            iterator_types=[PARALLEL, PARALLEL, REDUCTION],
+            body=body(element, 3, multiply_add, names=["a", "b", "acc"]),
+        )
+        rewriter.replace(op, generic)
 
 
 def broadcast_map(source: Sequence[int], target: Sequence[int]) -> AffineMap:
@@ -155,7 +183,14 @@ def broadcast_map(source: Sequence[int], target: Sequence[int]) -> AffineMap:
         (8, 1)   -> (8, 256):  (i, j) -> (i, 0)
         (1,)     -> (1,):      (i) -> (i)
     """
-    raise NotImplementedError
+    offset = len(target) - len(source)
+    results = [
+        AffineExpr.constant(0)
+        if size == 1 and target[offset + d] != 1
+        else AffineExpr.dimension(offset + d)
+        for d, size in enumerate(source)
+    ]
+    return AffineMap(len(target), 0, tuple(results))
 
 
 class GeneralizeBroadcast(RewritePattern):
@@ -163,7 +198,16 @@ class GeneralizeBroadcast(RewritePattern):
 
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: BroadcastOp, rewriter: PatternRewriter) -> None:
-        raise NotImplementedError
+        type = op.result.type
+        source, target = op.input.type.get_shape(), type.get_shape()
+        generic = GenericOp(
+            inputs=[op.input],
+            output=empty(type, rewriter),
+            indexing_maps=[broadcast_map(source, target), identity(len(target))],
+            iterator_types=[PARALLEL] * len(target),
+            body=body(type.element_type, 2, lambda emit, args: args[0]),
+        )
+        rewriter.replace(op, generic)
 
 
 @dataclass(frozen=True)

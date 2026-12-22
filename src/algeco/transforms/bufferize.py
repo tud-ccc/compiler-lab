@@ -39,7 +39,8 @@ def can_write_in_place(op: GenericOp) -> bool:
     `tensor.empty` or the result of another generic (not a function argument
     or a constant).
     """
-    raise NotImplementedError
+    init = op.output
+    return isinstance(init.owner, tensor.EmptyOp | GenericOp) and init.has_one_use()
 
 
 def result_destination(returned: SSAValue) -> SSAValue | None:
@@ -49,7 +50,10 @@ def result_destination(returned: SSAValue) -> SSAValue | None:
     write in place. If the chain ends in a `tensor.empty`, its buffer will be
     `%out`.
     """
-    raise NotImplementedError
+    value = returned
+    while isinstance(value.owner, GenericOp) and can_write_in_place(value.owner):
+        value = value.owner.output
+    return value if isinstance(value.owner, tensor.EmptyOp) else None
 
 
 @dataclass
@@ -72,7 +76,11 @@ class Bufferizer:
 
         It is inserted before `before` and remembered in `self.allocs`.
         """
-        raise NotImplementedError
+        alloc = memref.AllocOp.get(type.element_type, shape=type.get_shape())
+        Rewriter.insert_op(alloc, InsertPoint.before(before))
+        alloc.memref.name_hint = f"t{len(self.allocs)}"
+        self.allocs.append(alloc.memref)
+        return alloc.memref
 
     def copy(self, source: SSAValue, dest: SSAValue, before: Operation) -> None:
         """Copy the buffer `source` into `dest` (same type), before `before`.
@@ -80,7 +88,15 @@ class Bufferizer:
         The copy is an all-parallel `algeco.generic` on buffers with identity maps,
         whose body yields the element of `source`.
         """
-        raise NotImplementedError
+        rank = len(dest.type.get_shape())
+        generic = GenericOp(
+            inputs=[source],
+            output=dest,
+            indexing_maps=[AffineMap.identity(rank)] * 2,
+            iterator_types=[PARALLEL] * rank,
+            body=body(dest.type.element_type, 2, lambda emit, args: args[0]),
+        )
+        Rewriter.insert_op(generic, InsertPoint.before(before))
 
     def bufferize_generic(self, op: GenericOp) -> None:
         """Insert the same generic on buffers before `op`.
@@ -90,7 +106,20 @@ class Bufferizer:
         `can_write_in_place(op)`, otherwise into a new buffer holding a copy of
         `outs`. Records that buffer for the result in `self.buffers`.
         """
-        raise NotImplementedError
+        if can_write_in_place(op):
+            dest = self.buffers[op.output]
+        else:
+            dest = self.allocate(op.output.type, op)
+            self.copy(self.buffers[op.output], dest, op)
+        generic = GenericOp(
+            inputs=[self.buffers[value] for value in op.inputs],
+            output=dest,
+            indexing_maps=op.maps(),
+            iterator_types=op.iterators(),
+            body=op.detach_region(op.body),
+        )
+        Rewriter.insert_op(generic, InsertPoint.before(op))
+        self.buffers[op.result] = dest
 
     def bufferize_return(self, op: func.ReturnOp, out: SSAValue) -> None:
         """Finish the function, before the return `op`.
@@ -99,7 +128,11 @@ class Bufferizer:
         frees every allocation (in any order). The driver then replaces `op` with
         an empty `func.return`.
         """
-        raise NotImplementedError
+        result = self.buffers[op.arguments[0]]
+        if result is not out:
+            self.copy(result, out, op)
+        for buffer in reversed(self.allocs):
+            Rewriter.insert_op(memref.DeallocOp.get(buffer), InsertPoint.before(op))
 
     def run(self) -> None:
         block = self.function.body.block

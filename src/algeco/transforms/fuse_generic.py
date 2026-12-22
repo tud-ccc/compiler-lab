@@ -60,7 +60,13 @@ def can_fuse(producer: GenericOp, consumer: GenericOp) -> bool:
       input, not as its `outs`
     - the producer doesn't read its output (the fused op has no place for it)
     """
-    return False
+    return (
+        all_parallel(producer)
+        and all_parallel(consumer)
+        and producer.result.has_one_use()
+        and producer.result in consumer.inputs
+        and not reads_output(producer)
+    )
 
 
 def fused_map(m: AffineMap, producer_out: AffineMap, c: AffineMap) -> AffineMap:
@@ -69,7 +75,9 @@ def fused_map(m: AffineMap, producer_out: AffineMap, c: AffineMap) -> AffineMap:
     `m` is the input's map in the producer, `producer_out` the producer's
     output map `o`, and `c` the consumer's map for the producer's result.
     """
-    raise NotImplementedError
+    inverse = producer_out.inverse_permutation()
+    assert inverse is not None
+    return m.compose(inverse).compose(c)
 
 
 class FuseElementwise(RewritePattern):
@@ -97,7 +105,43 @@ class FuseElementwise(RewritePattern):
         `fused_map`), and the body computes the producer's body first, using its
         yielded value instead of that input.
         """
-        raise NotImplementedError
+        maps = consumer.maps()
+        producer_maps = producer.maps()
+        new_maps = [
+            fused_map(m, producer_maps[-1], maps[index]) for m in producer_maps[:-1]
+        ]
+
+        # The body: the producer's arguments take the place of its result.
+        block = consumer.body.block
+        producer_block = producer.body.block
+        result_arg = block.args[index]
+        new_args = [
+            block.insert_arg(arg.type, index + n)
+            for n, arg in enumerate(producer_block.args[:-1])
+        ]
+        producer_yield = producer_block.last_op
+        assert isinstance(producer_yield, YieldOp)
+        # (the producer's output argument is unused: any value will do)
+        rewriter.inline_block(
+            producer_block, InsertPoint.at_start(block), [*new_args, result_arg]
+        )
+        result_arg.replace_all_uses_with(producer_yield.value)
+        rewriter.erase(producer_yield)
+        block.erase_arg(result_arg)
+
+        fused = GenericOp(
+            inputs=[
+                *consumer.inputs[:index],
+                *producer.inputs,
+                *consumer.inputs[index + 1 :],
+            ],
+            output=consumer.output,
+            indexing_maps=[*maps[:index], *new_maps, *maps[index + 1 :]],
+            iterator_types=consumer.iterators(),
+            body=consumer.detach_region(consumer.body),
+        )
+        rewriter.replace(consumer, fused)
+        rewriter.erase(producer)
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +153,7 @@ def is_zero_fill(op: GenericOp) -> bool:
     """Does `op` write zero to every element: no inputs, and a body that yields
     a constant zero?
     """
-    raise NotImplementedError
+    return not op.inputs and scalar.is_zero(yielded(op))
 
 
 def is_sum(op: GenericOp) -> bool:
@@ -118,14 +162,22 @@ def is_sum(op: GenericOp) -> bool:
     `acc` is the previous value of the output element, and must not be used
     anywhere else.
     """
-    raise NotImplementedError
+    acc = op.body.block.args[-1]
+    add = yielded(op).owner
+    return scalar.is_add(add) and acc in add.operands and acc.has_one_use()
 
 
 def is_elementwise_add(op: GenericOp) -> bool:
     """Is `op` the elementwise sum of its two inputs: all-parallel, identity
     maps, and a body that yields the sum of the two input arguments?
     """
-    raise NotImplementedError
+    if len(op.inputs) != 2 or not all_parallel(op):
+        return False
+    if any(m != AffineMap.identity(m.num_dims) for m in op.maps()):
+        return False
+    x, y, _ = op.body.block.args
+    add = yielded(op).owner
+    return scalar.is_add(add) and set(add.operands) == {x, y}
 
 
 class FoldBias(RewritePattern):
@@ -139,7 +191,25 @@ class FoldBias(RewritePattern):
 
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: GenericOp, rewriter: PatternRewriter) -> None:
-        return
+        if not is_elementwise_add(op):
+            return
+        for value, other in (op.inputs, reversed(op.inputs)):
+            total = defined_by(value, GenericOp)
+            if total is None or not is_sum(total) or not value.has_one_use():
+                continue
+            fill = defined_by(total.output, GenericOp)
+            if fill is None or not is_zero_fill(fill):
+                continue
+            folded = GenericOp(
+                inputs=total.inputs,
+                output=other,
+                indexing_maps=total.maps(),
+                iterator_types=total.iterators(),
+                body=total.detach_region(total.body),
+            )
+            rewriter.replace(op, folded)
+            rewriter.erase(total)
+            return
 
 
 @dataclass(frozen=True)

@@ -97,13 +97,16 @@ class AlgecoEmitter:
         return self.builder.insert(AddOp(lhs, rhs)).result
 
     def visit_Maximum(self, node: Maximum, operands: list[SSAValue]) -> SSAValue:
-        raise NotImplementedError
+        lhs, rhs = operands
+        return self.builder.insert(MaxOp(lhs, rhs)).result
 
     def visit_MatMul(self, node: MatMul, operands: list[SSAValue]) -> SSAValue:
-        raise NotImplementedError
+        lhs, rhs = operands
+        return self.builder.insert(MatmulOp(lhs, rhs)).result
 
     def visit_Broadcast(self, node: Broadcast, operands: list[SSAValue]) -> SSAValue:
-        raise NotImplementedError
+        (operand,) = operands
+        return self.builder.insert(BroadcastOp(operand, node.shape)).result
 
     # ------------------------------------------------------------------
     # Constants

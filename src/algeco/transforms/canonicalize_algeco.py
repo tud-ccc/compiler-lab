@@ -31,7 +31,15 @@ class ReassociateMax(RewritePattern):
 
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: MaxOp, rewriter: PatternRewriter) -> None:
-        return
+        inner = defined_by(op.lhs, MaxOp)
+        if inner is None or not inner.result.has_one_use():
+            return
+        x, a, b = inner.lhs, inner.rhs, op.rhs
+        if defined_by(a, BroadcastOp) is None or defined_by(b, BroadcastOp) is None:
+            return
+        new_inner = MaxOp(a, b)
+        rewriter.insert_op(new_inner)
+        rewriter.replace(op, MaxOp(x, new_inner.result))
 
 
 class HoistBroadcastOutOfMax(RewritePattern):
@@ -39,4 +47,10 @@ class HoistBroadcastOutOfMax(RewritePattern):
 
     @op_type_rewrite_pattern
     def match_and_rewrite(self, op: MaxOp, rewriter: PatternRewriter) -> None:
-        return
+        bc_a, bc_b = defined_by(op.lhs, BroadcastOp), defined_by(op.rhs, BroadcastOp)
+        if bc_a is None or bc_b is None or bc_a.input.type != bc_b.input.type:
+            return
+        small = MaxOp(bc_a.input, bc_b.input)
+        rewriter.insert_op(small)
+        assert isinstance(op.result.type, TensorType)
+        rewriter.replace(op, BroadcastOp(small.result, op.result.type.get_shape()))

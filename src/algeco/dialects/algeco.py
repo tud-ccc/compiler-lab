@@ -130,7 +130,15 @@ class MaxOp(IRDLOperation, HasFolderInterface):
         Returns a list with one `DenseIntOrFPElementsAttr` of the result type, or
         None if an operand is not a constant.
         """
-        return None
+        a, b = constant_value(self.lhs), constant_value(self.rhs)
+        if a is None or b is None:
+            return None
+        result = maximum_of_arrays(a, b)
+        return [
+            DenseIntOrFPElementsAttr.from_list(
+                self.result.type, result.ravel().tolist()
+            )
+        ]
 
 
 @irdl_op_definition
@@ -150,6 +158,37 @@ class MatmulOp(IRDLOperation):
 
     name = "algeco.matmul"
 
+    lhs = operand_def(TensorType)
+    rhs = operand_def(TensorType)
+    result = result_def(TensorType)
+
+    traits = traits_def(Pure())
+    assembly_format = (
+        "$lhs `,` $rhs attr-dict `:` `(` type($lhs) `,` type($rhs) `)` `->` "
+        "type($result)"
+    )
+
+    def __init__(self, lhs, rhs):
+        (m, _), (_, n) = lhs.type.get_shape(), rhs.type.get_shape()
+        result = TensorType(lhs.type.element_type, (m, n))
+        super().__init__(operands=[lhs, rhs], result_types=[result])
+
+    def verify_(self) -> None:
+        check_element_types(self)
+        shapes = [v.type.get_shape() for v in (self.lhs, self.rhs, self.result)]
+        if any(len(s) != 2 for s in shapes):
+            raise VerifyException("'algeco.matmul' works on 2-d tensors")
+        (m, p), (p2, n), result = shapes
+        if p != p2:
+            raise VerifyException(
+                f"'algeco.matmul': inner dimension mismatch ({p} and {p2})"
+            )
+        if result != (m, n):
+            raise VerifyException(
+                f"'algeco.matmul': result must be {m}x{n}, not "
+                f"{'x'.join(map(str, result))}"
+            )
+
 
 @irdl_op_definition
 class BroadcastOp(IRDLOperation):
@@ -164,6 +203,28 @@ class BroadcastOp(IRDLOperation):
     """
 
     name = "algeco.broadcast"
+
+    input = operand_def(TensorType)
+    result = result_def(TensorType)
+
+    traits = traits_def(Pure())
+    assembly_format = "$input attr-dict `:` type($input) `->` type($result)"
+
+    def __init__(self, input, shape):
+        result = TensorType(input.type.element_type, shape)
+        super().__init__(operands=[input], result_types=[result])
+
+    def verify_(self) -> None:
+        check_element_types(self)
+        source = self.input.type.get_shape()
+        target = self.result.type.get_shape()
+        offset = len(target) - len(source)
+        if offset < 0 or any(
+            size not in (1, target[offset + d]) for d, size in enumerate(source)
+        ):
+            raise VerifyException(
+                f"'algeco.broadcast': cannot broadcast {source} to {target}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +357,64 @@ class GenericOp(IRDLOperation):
         - the output map has every parallel dimension exactly once, and
           nothing else
         """
-        pass
+        operands = [*self.inputs, self.output]
+        maps = self.maps()
+        iterators = self.iterators()
+        if len(maps) != len(operands):
+            raise VerifyException(
+                f"'algeco.generic': expected {len(operands)} indexing maps "
+                f"(one per operand), got {len(maps)}"
+            )
+        for n, (value, m) in enumerate(zip(operands, maps, strict=True)):
+            if m.num_dims != len(iterators) or m.num_symbols != 0:
+                raise VerifyException(
+                    f"'algeco.generic': indexing map #{n} must have "
+                    f"{len(iterators)} dimensions (one per iterator) and no symbols"
+                )
+            shape = value.type.get_shape()
+            if len(m.results) != len(shape):
+                raise VerifyException(
+                    f"'algeco.generic': indexing map #{n} has {len(m.results)} "
+                    f"results, but its operand has rank {len(shape)}"
+                )
+            for expr, size in zip(m.results, shape, strict=True):
+                if isinstance(expr, AffineConstantExpr):
+                    if not 0 <= expr.value < size:
+                        raise VerifyException(
+                            f"'algeco.generic': constant {expr.value} in indexing "
+                            f"map #{n} is out of bounds"
+                        )
+                elif not isinstance(expr, AffineDimExpr):
+                    raise VerifyException(
+                        f"'algeco.generic': results of indexing map #{n} must be "
+                        f"a dimension or a constant, not '{expr}'"
+                    )
+
+        sizes: dict[int, int] = {}
+        for value, m in zip(operands, maps, strict=True):
+            for expr, size in zip(m.results, value.type.get_shape(), strict=True):
+                if isinstance(expr, AffineDimExpr):
+                    if sizes.setdefault(expr.position, size) != size:
+                        raise VerifyException(
+                            f"'algeco.generic': operands disagree on the size of "
+                            f"d{expr.position} ({sizes[expr.position]} and {size})"
+                        )
+        for d in range(len(iterators)):
+            if d not in sizes:
+                raise VerifyException(
+                    f"'algeco.generic': no operand gives the size of d{d}"
+                )
+
+        out_dims = [
+            e.position if isinstance(e, AffineDimExpr) else None
+            for e in maps[-1].results
+        ]
+        parallel = [d for d, t in enumerate(iterators) if t == PARALLEL]
+        if sorted(d for d in out_dims if d is not None) != parallel or None in out_dims:
+            raise VerifyException(
+                "'algeco.generic': the output map must use every parallel "
+                "dimension exactly once, and nothing else"
+            )
 
     def verify_body(self) -> None:
         """Check the block arguments, the terminator, and values from above."""
